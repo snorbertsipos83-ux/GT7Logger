@@ -66,6 +66,8 @@ jobs:
           python-version: "3.12"
 
       - name: Csomagok telepítése
+        env:
+          VGAMEPAD_SKIP_VIGEMBUS_INSTALL: "true"
         run: pip install pycryptodome vgamepad pyinstaller
 
       - name: EXE készítése
