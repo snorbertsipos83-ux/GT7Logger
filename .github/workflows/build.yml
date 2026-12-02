@@ -68,6 +68,9 @@ jobs:
           cd rp/chiaki-ng
           git checkout 43728af2e639fecb8a7af1cd68c29820a40de973
           git submodule update --init --depth 1 third-party/nanopb third-party/jerasure third-party/gf-complete third-party/curl
+          # az internetes (holepunch) részhez kellő curl-opció nem kell nekünk: kikapcsoljuk
+          sed -i 's/target_compile_definitions(chiaki-lib PRIVATE CHIAKI_CURL_SCHANNEL_AIA=1)/# CHIAKI_CURL_SCHANNEL_AIA kikapcsolva/' lib/CMakeLists.txt
+          grep -n "SCHANNEL_AIA" lib/CMakeLists.txt lib/src/remote/holepunch.c | head
 
       - uses: msys2/setup-msys2@v2
         with:
