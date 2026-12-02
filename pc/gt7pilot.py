@@ -75,7 +75,7 @@ def parse(d):
 class Telemetry:
     """Háttérszálon fogadja a GT7 csomagokat; a legutolsó állapot a .state-ben."""
 
-    def __init__(self, ps5_ip, heartbeat="~"):
+    def __init__(self, ps5_ip, heartbeat="C"):
         self.ps5_ip = ps5_ip
         self.heartbeat = heartbeat
         self.state = None
@@ -479,14 +479,21 @@ def logs_folder():
 
 def start(ps5_ip):
     rec = Recorder(logs_folder())
-    tel = Telemetry(ps5_ip)
+    rec.heartbeat = "C"
+    tel = Telemetry(ps5_ip, heartbeat="C")
     tel.on_packet = rec.packet
-    rec.info(f"PS5={ps5_ip} heartbeat=~ program=gt7pilot 1.0")
+    rec.info(f"PS5={ps5_ip} heartbeat=C program=gt7pilot 1.1")
     print(f"Felvétel: {rec.path}")
     print("Várakozás a GT7 adatokra (a GT7 fusson, és legyél pályán)...")
     t0 = time.time()
+    fallback = False
     while not tel.alive():
-        if time.time() - t0 > 15:
+        if not fallback and time.time() - t0 > 6:
+            print("C csomagra nem jön válasz, áttérek a ~ csomagra...")
+            tel.heartbeat = rec.heartbeat = "~"
+            rec.info("C heartbeatre 6 mp alatt nem jött adat -> ~")
+            fallback = True
+        if time.time() - t0 > 20:
             print("\nHIBA: 15 mp alatt nem jött adat.")
             print("- Jó a PS5 IP-címe? (PS5: Beállítások > Hálózat > Kapcsolat állapota)")
             print("- A gép ugyanazon az otthoni hálózaton van, mint a PS5?")
@@ -494,7 +501,8 @@ def start(ps5_ip):
             tel.close(); rec.close()
             sys.exit(1)
         time.sleep(0.2)
-    print("Adat érkezik. ✓")
+    time.sleep(1)
+    print("Adat érkezik. ✓  Csomagok:", tel.sizes)
     return tel, rec
 
 
@@ -527,13 +535,8 @@ def cmd_figyel(ps5_ip):
 
 def cmd_teszt(ps5_ip):
     tel, rec = start(ps5_ip)
-    print("Csomagtípusok próbája (A, B, C, ~ – 4 mp-enként)...")
-    for hb in "ABC~":
-        tel.heartbeat = hb
-        rec.heartbeat = hb
-        rec.marker(f"Heartbeat: {hb}")
-        time.sleep(4)
-    print("Látott csomagok:", tel.sizes)
+    time.sleep(3)
+    print("Látott csomagok (változat, méret):", tel.sizes)
 
     print("\nKontrollerpróba. Az autó álljon a pályán. (A Pylux és a PS Remote Play legyen bezárva!)")
     print("Enter = indulás, Ctrl+C = kihagyás")
