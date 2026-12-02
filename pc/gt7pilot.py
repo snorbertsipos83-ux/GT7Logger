@@ -361,6 +361,23 @@ class Pilot:
             time.sleep(1 / 60)
         return False
 
+    def resume(self):
+        """A kontroller csatlakozásakor a GT7 szünetre vált – ezt oldja fel.
+        Előbb az OPTIONS gombbal próbálja, utána a menü kiválasztott pontjával (X)."""
+        time.sleep(2.0)                      # a játék ennyi idő alatt vált szünetre
+        for attempt, button in enumerate(["OPTIONS", "CROSS", "OPTIONS", "CROSS"]):
+            s = self.tel.state
+            if s and not s["paused"]:
+                if attempt:
+                    self.rec.marker("Szünet feloldva")
+                    print("Szünet feloldva. ✓")
+                return
+            print(f"A játék szünetel – {button} gomb...")
+            self.pad.press(button, 0.2)
+            time.sleep(1.5)
+        if self.tel.state and self.tel.state["paused"]:
+            raise Abort("A játék szünetel, és nem sikerült folytatni. Nyomd meg a Folytatást a kontrolleren.")
+
     def speed_hold(self, target):
         """Egyszerű sebességtartó: a gáz/fék a célsebesség eltérésével arányos."""
         def th(s):
@@ -528,6 +545,7 @@ def cmd_teszt(ps5_ip):
     try:
         pad = Pad(ps5_ip)
         p = Pilot(tel, pad, rec)
+        p.resume()
         p.hold(2, throttle=0.3, label="Próba: 30% gáz")
         got = tel.state["throttle"]
         p.hold(1, throttle=0, brake=0.5, label="Próba: 50% fék")
@@ -559,6 +577,7 @@ def cmd_kiserlet(ps5_ip, name):
     try:
         pad = Pad(ps5_ip)
         p = Pilot(tel, pad, rec)
+        p.resume()
         for n in names:
             title, fn = EXPERIMENTS[n]
             print(f"\n=== {title} ===")
