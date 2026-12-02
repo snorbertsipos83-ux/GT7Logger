@@ -1,0 +1,513 @@
+"""GT7 robotpilóta – Windows.
+
+A Pylux (Remote Play) kapcsolja össze a gépet a PS5-tel. Ez a program egy virtuális
+DualShock 4 kontrollert hoz létre (ViGEmBus), amit a Pylux továbbít a PS5-nek,
+közben pedig a GT7 telemetriáját olvassa és rögzíti.
+
+Használat (a gt7pilot.exe mellett egy parancssorban):
+  gt7pilot teszt  <PS5 IP>                 kapcsolat- és kontrollerpróba
+  gt7pilot figyel <PS5 IP>                 csak élő adatok és rögzítés
+  gt7pilot kiserlet <PS5 IP> <név|mind>    automatikus kísérlet(ek)
+  gt7pilot lista                           a kísérletek listája
+
+Vészleállítás: ESC vagy Ctrl+C – minden pedált és a kormányt azonnal elengedi.
+"""
+import math
+import os
+import socket
+import struct
+import sys
+import threading
+import time
+from datetime import datetime
+
+from Crypto.Cipher import Salsa20
+
+KEY = b"Simulator Interface Packet GT7 ver 0.0"[:32]
+VARIANTS = [("A", 0xDEADBEAF), ("B", 0xDEADBEEF), ("~", 0x55FABB4F)]
+MAGIC = 0x47375330
+RECV_PORT, SEND_PORT = 33740, 33739
+
+
+# --------------------------------------------------------------------------- telemetria
+
+def decrypt(packet):
+    if len(packet) < 0x44:
+        return None, None
+    iv1 = struct.unpack_from("<I", packet, 0x40)[0]
+    for name, const in VARIANTS:
+        nonce = struct.pack("<II", iv1 ^ const, iv1)
+        d = Salsa20.new(key=KEY, nonce=nonce).decrypt(packet)
+        if struct.unpack_from("<I", d, 0)[0] == MAGIC:
+            return d, name
+    return None, None
+
+
+def parse(d):
+    f = lambda o: struct.unpack_from("<f", d, o)[0]
+    t = {
+        "pos": (f(0x04), f(0x08), f(0x0C)),
+        "rpm": f(0x3C),
+        "fuel": f(0x44),
+        "speed": f(0x4C) * 3.6,
+        "tyre_temp": [f(0x60 + 4 * i) for i in range(4)],
+        "packet_id": struct.unpack_from("<i", d, 0x70)[0],
+        "lap": struct.unpack_from("<h", d, 0x74)[0],
+        "flags": struct.unpack_from("<H", d, 0x8E)[0],
+        "gear": d[0x90] & 0x0F,
+        "throttle": d[0x91],
+        "brake": d[0x92],
+        "wheel_rps": [f(0xA4 + 4 * i) for i in range(4)],
+        "tyre_radius": [f(0xB4 + 4 * i) for i in range(4)],
+        "unknown_d4": [f(0xD4 + 4 * i) for i in range(8)],
+        "size": len(d),
+    }
+    t["on_track"] = bool(t["flags"] & 1)
+    t["paused"] = bool(t["flags"] & 2)
+    t["loading"] = bool(t["flags"] & 4)
+    if len(d) >= 0x13C:
+        t["steer"] = f(0x128)
+    return t
+
+
+class Telemetry:
+    """Háttérszálon fogadja a GT7 csomagokat; a legutolsó állapot a .state-ben."""
+
+    def __init__(self, ps5_ip, heartbeat="~"):
+        self.ps5_ip = ps5_ip
+        self.heartbeat = heartbeat
+        self.state = None
+        self.last_time = 0.0
+        self.count = 0
+        self.undecrypted = 0
+        self.sizes = {}
+        self.on_packet = None          # (nyers vagy visszafejtett bájtok, változat) -> None
+        self._run = True
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("0.0.0.0", RECV_PORT))
+        self.sock.settimeout(0.2)
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _loop(self):
+        last_hb = 0
+        while self._run:
+            now = time.time()
+            if now - last_hb > 1.0:
+                try:
+                    self.sock.sendto(self.heartbeat.encode(), (self.ps5_ip, SEND_PORT))
+                except OSError as e:
+                    print("Heartbeat hiba:", e)
+                last_hb = now
+            try:
+                data, _ = self.sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            d, var = decrypt(data)
+            key = f"{var or '?'} {len(data)} bájt"
+            self.sizes[key] = self.sizes.get(key, 0) + 1
+            if d is None:
+                self.undecrypted += 1
+                if self.on_packet:
+                    self.on_packet(data, None)
+                continue
+            self.state = parse(d)
+            self.last_time = time.time()
+            self.count += 1
+            if self.on_packet:
+                self.on_packet(d, var)
+
+    def alive(self):
+        return self.state is not None and time.time() - self.last_time < 1.0
+
+    def close(self):
+        self._run = False
+        self.sock.close()
+
+
+# --------------------------------------------------------------------------- rögzítés
+
+class Recorder:
+    """Ugyanaz a .gt7log formátum, mint az iPhone-os appé (tools/gt7log.py olvassa)."""
+
+    def __init__(self, folder):
+        os.makedirs(folder, exist_ok=True)
+        self.path = os.path.join(folder, datetime.now().strftime("GT7_PC_%Y-%m-%d_%H-%M-%S.gt7log"))
+        self.f = open(self.path, "wb")
+        self.f.write(b"GT7LOG1\n")
+        self.t0 = time.time()
+        self.heartbeat = "~"
+        self.lock = threading.Lock()
+
+    def _rec(self, kind, variant, payload):
+        hdr = struct.pack("<BdBBH", kind, time.time() - self.t0, ord(self.heartbeat), ord(variant), len(payload))
+        with self.lock:
+            self.f.write(hdr + payload)
+
+    def packet(self, data, variant):
+        self._rec(1 if variant else 2, variant or "?", bytes(data))
+
+    def marker(self, text):
+        print(f"  [jelölés] {text}")
+        self._rec(3, "-", text.encode("utf-8"))
+
+    def info(self, text):
+        self._rec(4, "-", text.encode("utf-8"))
+
+    def close(self):
+        with self.lock:
+            self.f.close()
+
+
+# --------------------------------------------------------------------------- kontroller
+
+class Pad:
+    """Virtuális DualShock 4. GT7 alapkiosztás: R2 gáz, L2 fék, bal kar kormány."""
+
+    def __init__(self):
+        import vgamepad as vg
+        self.vg = vg
+        self.pad = vg.VDS4Gamepad()
+        self.throttle = self.brake = 0.0
+        self.steer = 0.0
+        self.release()
+
+    def set(self, throttle=None, brake=None, steer=None):
+        if throttle is not None:
+            self.throttle = min(1.0, max(0.0, throttle))
+        if brake is not None:
+            self.brake = min(1.0, max(0.0, brake))
+        if steer is not None:
+            self.steer = min(1.0, max(-1.0, steer))
+        self.pad.right_trigger(value=int(self.throttle * 255))
+        self.pad.left_trigger(value=int(self.brake * 255))
+        self.pad.left_joystick_float(x_value_float=self.steer, y_value_float=0.0)
+        self.pad.update()
+
+    def press(self, button, seconds=0.15):
+        b = getattr(self.vg.DS4_BUTTONS, f"DS4_BUTTON_{button}")
+        self.pad.press_button(button=b)
+        self.pad.update()
+        time.sleep(seconds)
+        self.pad.release_button(button=b)
+        self.pad.update()
+
+    def release(self):
+        self.throttle = self.brake = self.steer = 0.0
+        self.pad.reset()
+        self.pad.update()
+
+
+# --------------------------------------------------------------------------- vészleállítás
+
+class Abort(Exception):
+    pass
+
+
+def esc_pressed():
+    if os.name != "nt":
+        return False
+    import msvcrt
+    while msvcrt.kbhit():
+        if msvcrt.getch() in (b"\x1b",):
+            return True
+    return False
+
+
+class Pilot:
+    def __init__(self, tel, pad, rec):
+        self.tel, self.pad, self.rec = tel, pad, rec
+
+    def check(self):
+        if esc_pressed():
+            raise Abort("ESC – vészleállítás")
+        if not self.tel.alive():
+            raise Abort("Nem jön telemetria (szünet, menü vagy megszakadt kapcsolat)")
+        s = self.tel.state
+        if s["paused"]:
+            raise Abort("A játék szünetel")
+
+    def hold(self, seconds, throttle=None, brake=None, steer=None, until=None, label=None):
+        """Bemenetek tartása adott ideig, vagy amíg az until(state) igaz nem lesz."""
+        if label:
+            self.rec.marker(label)
+        end = time.time() + seconds
+        while time.time() < end:
+            self.check()
+            s = self.tel.state
+            if until and until(s):
+                return True
+            th = throttle(s) if callable(throttle) else throttle
+            br = brake(s) if callable(brake) else brake
+            st = steer(time.time()) if callable(steer) else steer
+            self.pad.set(throttle=th, brake=br, steer=st)
+            time.sleep(1 / 60)
+        return False
+
+    def speed_hold(self, target):
+        """Egyszerű sebességtartó: a gáz/fék a célsebesség eltérésével arányos."""
+        def th(s):
+            return max(0.0, min(1.0, (target - s["speed"]) * 0.08 + 0.25))
+        def br(s):
+            return max(0.0, min(1.0, (s["speed"] - target - 5) * 0.05))
+        return th, br
+
+    def stop_car(self):
+        self.hold(20, throttle=0, brake=0.8, steer=0, until=lambda s: s["speed"] < 2, label="Megállás")
+        self.pad.release()
+
+
+# --------------------------------------------------------------------------- kísérletek
+
+def exp_allo(p):
+    p.hold(15, throttle=0, brake=0, steer=0, label="Álló autó, semmi bemenet")
+    p.hold(3, throttle=0.6, label="Gázfröccs állva (üresben/fékkel)")
+    p.hold(5, throttle=0, label="Elengedve")
+
+
+def exp_gyorsitas_fekezes(p):
+    for i in range(3):
+        p.hold(25, throttle=1, brake=0, steer=0, until=lambda s: s["speed"] > 150,
+               label=f"Padlógáz 150 km/h-ig ({i + 1}/3)")
+        p.hold(15, throttle=0, brake=1, steer=0, until=lambda s: s["speed"] < 3,
+               label=f"Teljes fékezés megállásig ({i + 1}/3)")
+        p.hold(2, throttle=0, brake=0, label="Szünet")
+
+
+def exp_gurulas(p):
+    p.hold(25, throttle=1, until=lambda s: s["speed"] > 120, label="Gyorsítás 120 km/h-ig")
+    p.hold(10, throttle=0, brake=0, label="Gurulás gáz és fék nélkül")
+    p.stop_car()
+
+
+def exp_kiporgetes(p):
+    p.stop_car()
+    p.hold(4, throttle=1, brake=0, steer=0, label="Kipörgetés állóból (kapcsold ki a TCS-t!)")
+    p.hold(3, throttle=0, label="Gáz elengedve")
+    p.stop_car()
+
+
+def exp_blokkolas(p):
+    p.hold(25, throttle=1, until=lambda s: s["speed"] > 120, label="Gyorsítás 120 km/h-ig")
+    p.hold(15, throttle=0, brake=1, until=lambda s: s["speed"] < 3,
+           label="Blokkoló fékezés (kapcsold ki az ABS-t!)")
+    p.pad.release()
+
+
+def exp_lepcsos_gaz(p):
+    p.stop_car()
+    for pct in (20, 40, 60, 80, 100):
+        p.hold(3, throttle=pct / 100, brake=0, steer=0, label=f"Gáz {pct}%")
+    p.stop_car()
+    p.hold(25, throttle=1, until=lambda s: s["speed"] > 100, label="Gyorsítás 100 km/h-ig")
+    for pct in (20, 40, 60, 80, 100):
+        p.hold(2, throttle=0, brake=pct / 100, label=f"Fék {pct}%")
+    p.stop_car()
+
+
+def exp_szlalom(p):
+    th, br = p.speed_hold(70)
+    p.hold(20, throttle=th, brake=br, steer=0, until=lambda s: s["speed"] > 65, label="Felgyorsítás 70 km/h-ra")
+    t0 = time.time()
+    p.hold(12, throttle=th, brake=br, steer=lambda t: 0.25 * math.sin(2 * math.pi * 0.5 * (t - t0)),
+           label="Szlalom ±25% kormány, 0,5 Hz, 70 km/h")
+    p.hold(4, throttle=th, brake=br, steer=0, label="Egyenesen")
+    p.stop_car()
+
+
+def exp_kormany_lepcso(p):
+    th, br = p.speed_hold(60)
+    p.hold(20, throttle=th, brake=br, steer=0, until=lambda s: s["speed"] > 55, label="Felgyorsítás 60 km/h-ra")
+    for st in (0.1, -0.1, 0.2, -0.2):
+        p.hold(1.5, throttle=th, brake=br, steer=st, label=f"Kormány {int(st * 100):+d}%")
+        p.hold(2.5, throttle=th, brake=br, steer=-st * 0.5, label="Vissza középre")
+        p.hold(2, throttle=th, brake=br, steer=0, label="Egyenesen")
+    p.stop_car()
+
+
+EXPERIMENTS = {
+    "allo": ("Álló autó", exp_allo),
+    "gyorsitas": ("Gyorsítás és teljes fékezés, 3x", exp_gyorsitas_fekezes),
+    "gurulas": ("Gurulás 120 km/h-ról", exp_gurulas),
+    "lepcsos": ("Lépcsős gáz és fék (20–100%)", exp_lepcsos_gaz),
+    "kiporgetes": ("Kipörgetés állóból (TCS ki)", exp_kiporgetes),
+    "blokkolas": ("Blokkoló fékezés (ABS ki)", exp_blokkolas),
+    "szlalom": ("Szlalom 70 km/h-val", exp_szlalom),
+    "kormany": ("Rövid kormánymozdulatok 60 km/h-val", exp_kormany_lepcso),
+}
+
+
+# --------------------------------------------------------------------------- parancsok
+
+def logs_folder():
+    return os.path.join(os.path.expanduser("~"), "Documents", "GT7Pilot")
+
+
+def start(ps5_ip):
+    rec = Recorder(logs_folder())
+    tel = Telemetry(ps5_ip)
+    tel.on_packet = rec.packet
+    rec.info(f"PS5={ps5_ip} heartbeat=~ program=gt7pilot 1.0")
+    print(f"Felvétel: {rec.path}")
+    print("Várakozás a GT7 adatokra (a GT7 fusson, és legyél pályán)...")
+    t0 = time.time()
+    while not tel.alive():
+        if time.time() - t0 > 15:
+            print("\nHIBA: 15 mp alatt nem jött adat.")
+            print("- Jó a PS5 IP-címe? (PS5: Beállítások > Hálózat > Kapcsolat állapota)")
+            print("- A gép ugyanazon az otthoni hálózaton van, mint a PS5?")
+            print("- A Windows tűzfal engedi a gt7pilot-ot? (első indításkor rákérdez)")
+            tel.close(); rec.close()
+            sys.exit(1)
+        time.sleep(0.2)
+    print("Adat érkezik. ✓")
+    return tel, rec
+
+
+def show(t, tel):
+    print(f"\r{t['speed']:6.1f} km/h  {t['rpm']:6.0f} rpm  fok:{t['gear']}  gáz:{t['throttle']:3d}  "
+          f"fék:{t['brake']:3d}  kör:{t['lap']}  pályán:{'igen' if t['on_track'] else 'nem'}  "
+          f"csomag:{t['size']}  ({tel.count})   ", end="", flush=True)
+
+
+def cmd_figyel(ps5_ip):
+    tel, rec = start(ps5_ip)
+    print("Kilépés: Ctrl+C. Jelölés: SZÓKÖZ")
+    try:
+        while True:
+            if os.name == "nt":
+                import msvcrt
+                while msvcrt.kbhit():
+                    if msvcrt.getch() == b" ":
+                        rec.marker("Kézi jelölés")
+            if tel.state:
+                show(tel.state, tel)
+            time.sleep(0.1)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        print("\nCsomagok:", tel.sizes)
+        tel.close(); rec.close()
+        print("Mentve:", rec.path)
+
+
+def cmd_teszt(ps5_ip):
+    tel, rec = start(ps5_ip)
+    print("Csomagtípusok próbája (A, B, C, ~ – 4 mp-enként)...")
+    for hb in "ABC~":
+        tel.heartbeat = hb
+        rec.heartbeat = hb
+        rec.marker(f"Heartbeat: {hb}")
+        time.sleep(4)
+    print("Látott csomagok:", tel.sizes)
+
+    print("\nKontrollerpróba. Az autó álljon a pályán, a Pylux legyen csatlakozva.")
+    print("Enter = indulás, Ctrl+C = kihagyás")
+    try:
+        input()
+    except KeyboardInterrupt:
+        tel.close(); rec.close(); return
+    pad = Pad()
+    p = Pilot(tel, pad, rec)
+    try:
+        p.hold(2, throttle=0.3, label="Próba: 30% gáz")
+        got = tel.state["throttle"]
+        p.hold(1, throttle=0, brake=0.5, label="Próba: 50% fék")
+        got_brake = tel.state["brake"]
+        pad.release()
+        print(f"\nA játék által látott gáz: {got}/255, fék: {got_brake}/255")
+        if got > 30 and got_brake > 30:
+            print("✓ A robotpilóta irányítja az autót. Mehetnek a kísérletek!")
+        else:
+            print("✗ A játék nem kapta meg a bemenetet. Lásd a README hibaelhárítását.")
+    except Abort as e:
+        print("\nLeállítva:", e)
+    finally:
+        pad.release(); tel.close(); rec.close()
+        print("Mentve:", rec.path)
+
+
+def cmd_kiserlet(ps5_ip, name):
+    names = list(EXPERIMENTS) if name == "mind" else [name]
+    for n in names:
+        if n not in EXPERIMENTS:
+            print("Ismeretlen kísérlet:", n); cmd_lista(); return
+    print("FIGYELEM: csak egyjátékos módban (pl. Time Trial / Special Stage Route X), soha online!")
+    print("Állj meg egy hosszú egyenes elején. Enter = indulás, ESC = vészleállítás.")
+    input()
+    tel, rec = start(ps5_ip)
+    pad = Pad()
+    p = Pilot(tel, pad, rec)
+    try:
+        for n in names:
+            title, fn = EXPERIMENTS[n]
+            print(f"\n=== {title} ===")
+            rec.marker(f"KÍSÉRLET KEZDETE | {n} | {title}")
+            fn(p)
+            pad.release()
+            rec.marker(f"KÍSÉRLET VÉGE | {n}")
+            time.sleep(2)
+        print("\nKész. ✓")
+    except (Abort, KeyboardInterrupt) as e:
+        rec.marker(f"MEGSZAKÍTVA | {e}")
+        print("\nLeállítva:", e or "Ctrl+C")
+    finally:
+        pad.release(); tel.close(); rec.close()
+        print("Mentve:", rec.path)
+
+
+def cmd_lista():
+    print("Kísérletek:")
+    for k, (title, _) in EXPERIMENTS.items():
+        print(f"  {k:12s} {title}")
+    print("  mind         az összes egymás után")
+
+
+def menu():
+    """Dupla kattintásos indításhoz: egyszerű menü, a PS5 IP-címét megjegyzi."""
+    cfg = os.path.join(logs_folder(), "ps5_ip.txt")
+    os.makedirs(logs_folder(), exist_ok=True)
+    ip = open(cfg).read().strip() if os.path.exists(cfg) else ""
+    print("=== GT7 robotpilóta ===")
+    new = input(f"PS5 IP-címe [{ip}]: ").strip()
+    if new:
+        ip = new
+        open(cfg, "w").write(ip)
+    if not ip:
+        print("IP-cím nélkül nem megy."); return
+    print("\n1 = teszt (kapcsolat + kontrollerpróba)\n2 = figyelés és rögzítés\n3 = kísérlet")
+    choice = input("Választás: ").strip()
+    if choice == "1":
+        cmd_teszt(ip)
+    elif choice == "2":
+        cmd_figyel(ip)
+    elif choice == "3":
+        cmd_lista()
+        cmd_kiserlet(ip, input("Kísérlet neve: ").strip())
+
+
+def main(argv):
+    if len(argv) < 2:
+        menu()
+        input("\nEnter = kilépés")
+        return
+    cmd = argv[1]
+    if cmd == "lista":
+        cmd_lista()
+    elif cmd == "teszt" and len(argv) >= 3:
+        cmd_teszt(argv[2])
+    elif cmd == "figyel" and len(argv) >= 3:
+        cmd_figyel(argv[2])
+    elif cmd == "kiserlet" and len(argv) >= 4:
+        cmd_kiserlet(argv[2], argv[3])
+    else:
+        print(__doc__)
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv)
+    except KeyboardInterrupt:
+        pass
