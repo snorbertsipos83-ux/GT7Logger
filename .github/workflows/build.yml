@@ -1,0 +1,57 @@
+name: IPA fordítása
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Visszafejtés ellenőrzése
+        run: |
+          swiftc -O Sources/GT7Crypto.swift Tests/main.swift -o crypto-check
+          ./crypto-check
+
+      - name: XcodeGen telepítése
+        run: brew install xcodegen
+
+      - name: Xcode projekt létrehozása
+        run: xcodegen generate
+
+      - name: Fordítás (aláírás nélkül)
+        run: |
+          xcodebuild -project GT7Logger.xcodeproj -scheme GT7Logger \
+            -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: IPA csomagolása
+        run: |
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/GT7Logger.app Payload/
+          zip -qr GT7Logger.ipa Payload
+
+      - name: IPA feltöltése
+        uses: actions/upload-artifact@v4
+        with:
+          name: GT7Logger-ipa
+          path: GT7Logger.ipa
+
+      - name: IPA mentése a build ágra
+        run: |
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git checkout --orphan build
+          git rm -rf --cached . > /dev/null
+          git add -f GT7Logger.ipa
+          git commit -m "IPA: $GITHUB_SHA"
+          git push -f origin build

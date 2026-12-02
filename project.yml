@@ -1,0 +1,26 @@
+name: GT7Logger
+options:
+  bundleIdPrefix: com.norbert
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  GT7Logger:
+    type: application
+    platform: iOS
+    sources: [Sources]
+    info:
+      path: Sources/Info.plist
+      properties:
+        CFBundleDisplayName: GT7 Rögzítő
+        CFBundleShortVersionString: "1.0"
+        CFBundleVersion: "1"
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        NSLocalNetworkUsageDescription: A PS5-ről érkező Gran Turismo 7 telemetria fogadásához kell.
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.norbert.gt7logger
+        TARGETED_DEVICE_FAMILY: "1"
+        SWIFT_VERSION: "5.0"
