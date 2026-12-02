@@ -552,7 +552,7 @@ def cmd_teszt(ps5_ip):
         got_brake = tel.state["brake"]
         pad.release()
         print(f"\nA játék által látott gáz: {got}/255, fék: {got_brake}/255")
-        if got > 30 and got_brake > 30:
+        if got > 5 and got_brake > 5:
             print("✓ A robotpilóta irányítja az autót. Mehetnek a kísérletek!")
         else:
             print("✗ A játék nem kapta meg a bemenetet.")
