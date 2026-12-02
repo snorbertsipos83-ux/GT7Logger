@@ -330,8 +330,29 @@ def esc_pressed():
 
 
 class Pilot:
-    def __init__(self, tel, pad, rec):
+    def __init__(self, tel, pad, rec, max_dist=300.0):
         self.tel, self.pad, self.rec = tel, pad, rec
+        self.max_dist = max_dist          # ennyi méter egyenes áll rendelkezésre
+        self.origin = None
+        self._prev = None                 # (idő, sebesség) az ütközésfigyeléshez
+
+    def set_origin(self):
+        s = self.tel.state
+        self.origin = (s["pos"][0], s["pos"][2])
+        self.rec.marker(f"Kiindulópont: x={self.origin[0]:.1f} z={self.origin[1]:.1f}, "
+                        f"rendelkezésre álló egyenes: {self.max_dist:.0f} m")
+
+    def distance(self):
+        if not self.origin:
+            return 0.0
+        x, _, z = self.tel.state["pos"]
+        return math.hypot(x - self.origin[0], z - self.origin[1])
+
+    def near_end(self):
+        """Igaz, ha a jelenlegi sebességről már fékezni kell, hogy beférjünk az egyenesbe."""
+        v = self.tel.state["speed"] / 3.6
+        braking = v * v / (2 * 7.0) + 15            # kb. 0,7 g lassulás + 15 m tartalék
+        return self.distance() + braking > self.max_dist
 
     def check(self):
         if esc_pressed():
@@ -343,6 +364,14 @@ class Pilot:
         s = self.tel.state
         if s["paused"]:
             raise Abort("A játék szünetel")
+        now = time.time()
+        if self._prev and now - self._prev[0] >= 0.25:
+            drop = self._prev[1] - s["speed"]
+            if drop > 20 and self.pad.brake < 0.5:
+                raise Abort(f"Ütközés gyanú: {drop:.0f} km/h-t lassult 0,25 mp alatt fékezés nélkül")
+            self._prev = (now, s["speed"])
+        elif not self._prev:
+            self._prev = (now, s["speed"])
 
     def hold(self, seconds, throttle=None, brake=None, steer=None, until=None, label=None):
         """Bemenetek tartása adott ideig, vagy amíg az until(state) igaz nem lesz."""
@@ -356,6 +385,10 @@ class Pilot:
                 return True
             th = throttle(s) if callable(throttle) else throttle
             br = brake(s) if callable(brake) else brake
+            if th and th > 0 and self.near_end():
+                self.rec.marker(f"Közel az egyenes vége ({self.distance():.0f} m) – fázis vége")
+                self.pad.set(throttle=0)
+                return True
             st = steer(time.time()) if callable(steer) else steer
             self.pad.set(throttle=th, brake=br, steer=st)
             time.sleep(1 / 60)
@@ -400,11 +433,11 @@ def exp_allo(p):
 
 
 def exp_gyorsitas_fekezes(p):
-    for i in range(3):
+    for i in range(1):
         p.hold(25, throttle=1, brake=0, steer=0, until=lambda s: s["speed"] > 150,
-               label=f"Padlógáz 150 km/h-ig ({i + 1}/3)")
+               label="Padlógáz 150 km/h-ig (vagy az egyenes végéig)")
         p.hold(15, throttle=0, brake=1, steer=0, until=lambda s: s["speed"] < 3,
-               label=f"Teljes fékezés megállásig ({i + 1}/3)")
+               label="Teljes fékezés megállásig")
         p.hold(2, throttle=0, brake=0, label="Szünet")
 
 
@@ -461,7 +494,7 @@ def exp_kormany_lepcso(p):
 
 EXPERIMENTS = {
     "allo": ("Álló autó", exp_allo),
-    "gyorsitas": ("Gyorsítás és teljes fékezés, 3x", exp_gyorsitas_fekezes),
+    "gyorsitas": ("Gyorsítás és teljes fékezés", exp_gyorsitas_fekezes),
     "gurulas": ("Gurulás 120 km/h-ról", exp_gurulas),
     "lepcsos": ("Lépcsős gáz és fék (20–100%)", exp_lepcsos_gaz),
     "kiporgetes": ("Kipörgetés állóból (TCS ki)", exp_kiporgetes),
@@ -573,17 +606,24 @@ def cmd_kiserlet(ps5_ip, name):
         if n not in EXPERIMENTS:
             print("Ismeretlen kísérlet:", n); cmd_lista(); return
     print("FIGYELEM: csak egyjátékos módban (pl. Time Trial / Special Stage Route X), soha online!")
-    print("Állj meg egy hosszú egyenes elején. Enter = indulás, ESC = vészleállítás.")
-    input()
+    print("Állj meg egy hosszú egyenes elején, az egyenes irányába.")
+    d = input("Milyen hosszú az egyenes előtted, méterben? [300]: ").strip()
+    max_dist = float(d) if d.replace(".", "").isdigit() else 300.0
+    input("Enter = indulás, ESC = vészleállítás. ")
     tel, rec = start(ps5_ip)
     pad = None
     try:
         pad = Pad(ps5_ip)
-        p = Pilot(tel, pad, rec)
+        p = Pilot(tel, pad, rec, max_dist)
         p.resume()
-        for n in names:
+        for i, n in enumerate(names):
+            if i:
+                pad.release()
+                input("\nÁllítsd vissza az autót egy egyenes elejére (pl. újraindítás), majd Enter... ")
+                p.resume()
             title, fn = EXPERIMENTS[n]
             print(f"\n=== {title} ===")
+            p.set_origin()
             rec.marker(f"KÍSÉRLET KEZDETE | {n} | {title}")
             fn(p)
             pad.release()
