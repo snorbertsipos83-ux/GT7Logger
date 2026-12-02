@@ -61,17 +61,55 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: chiaki-ng letöltése (nyílt forrású Remote Play könyvtár)
+        shell: bash
+        run: |
+          git clone --filter=blob:none https://github.com/streetpea/chiaki-ng rp/chiaki-ng
+          cd rp/chiaki-ng
+          git checkout 43728af2e639fecb8a7af1cd68c29820a40de973
+          git submodule update --init --depth 1 third-party/nanopb third-party/jerasure third-party/gf-complete third-party/curl
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: mingw64
+          update: true
+          pacboy: >-
+            cc:p
+            cmake:p
+            ninja:p
+            pkgconf:p
+            openssl:p
+            json-c:p
+            miniupnpc:p
+            libevent:p
+            protobuf:p
+            python:p
+            python-protobuf:p
+
+      - name: gt7rp.dll fordítása
+        shell: msys2 {0}
+        run: |
+          cd rp
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target gt7rp
+          mkdir -p ../dlls
+          cp build/gt7rp.dll ../dlls/
+          ldd build/gt7rp.dll | grep -i mingw64 | awk '{print $3}' | xargs -I{} cp {} ../dlls/
+          ls -la ../dlls
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Csomagok telepítése
-        env:
-          VGAMEPAD_SKIP_VIGEMBUS_INSTALL: "true"
-        run: pip install pycryptodome vgamepad pyinstaller
-
       - name: EXE készítése
-        run: pyinstaller --onefile --name gt7pilot --collect-all vgamepad pc/gt7pilot.py
+        run: |
+          pip install pycryptodome pyinstaller
+          pyinstaller --onefile --name gt7pilot --add-binary "dlls/*.dll;." pc/gt7pilot.py
+
+      - name: Gyors próba (a DLL betölthető-e)
+        shell: bash
+        run: |
+          cd dlls && python -c "import os,ctypes; os.add_dll_directory(os.getcwd()); l=ctypes.CDLL(os.path.abspath('gt7rp.dll')); print('gt7rp.dll OK', l.gt7rp_connect)"
 
       - name: EXE feltöltése
         uses: actions/upload-artifact@v4

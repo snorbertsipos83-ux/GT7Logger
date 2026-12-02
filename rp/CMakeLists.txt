@@ -1,0 +1,28 @@
+cmake_minimum_required(VERSION 3.16)
+project(gt7rp C CXX)
+
+# A chiaki-ng forrása a CHIAKI_DIR mappában (a fordítás letölti).
+set(CHIAKI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/chiaki-ng" CACHE PATH "chiaki-ng forrás")
+
+set(CHIAKI_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
+set(CHIAKI_ENABLE_CLI OFF CACHE BOOL "" FORCE)
+set(CHIAKI_ENABLE_GUI OFF CACHE BOOL "" FORCE)
+set(CHIAKI_ENABLE_SETSU OFF CACHE STRING "" FORCE)
+set(CHIAKI_ENABLE_STEAMDECK_NATIVE OFF CACHE STRING "" FORCE)
+set(CHIAKI_ENABLE_SPEEX OFF CACHE STRING "" FORCE)
+set(CHIAKI_ENABLE_FFMPEG_DECODER OFF CACHE STRING "" FORCE)
+set(CHIAKI_ENABLE_PI_DECODER OFF CACHE STRING "" FORCE)
+set(CHIAKI_ENABLE_STEAM_SHORTCUT OFF CACHE BOOL "" FORCE)
+set(CHIAKI_LIB_ENABLE_OPUS OFF CACHE BOOL "" FORCE)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+add_subdirectory(${CHIAKI_DIR} chiaki-build EXCLUDE_FROM_ALL)
+
+add_library(gt7rp SHARED gt7rp.c)
+target_link_libraries(gt7rp PRIVATE chiaki-lib)
+if(WIN32)
+  target_link_options(gt7rp PRIVATE -static-libgcc)
+endif()
+if(WIN32)
+  set_target_properties(gt7rp PROPERTIES PREFIX "")
+endif()

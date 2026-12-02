@@ -1,10 +1,12 @@
 """GT7 robotpilóta – Windows.
 
-A Pylux (Remote Play) kapcsolja össze a gépet a PS5-tel. Ez a program egy virtuális
-DualShock 4 kontrollert hoz létre (ViGEmBus), amit a Pylux továbbít a PS5-nek,
-közben pedig a GT7 telemetriáját olvassa és rögzíti.
+Saját Remote Play kapcsolattal (gt7rp.dll, a nyílt forrású chiaki-ng könyvtárra
+építve) közvetlenül a PS5-nek küldi a kontroller-bemenetet, közben pedig a GT7
+telemetriáját olvassa és rögzíti. Nincs szükség Pyluxra, és semmilyen PSN-jelszót
+vagy belépőkulcsot nem tárol: csak a fiókazonosítót és a párosítás kulcsait.
 
 Használat (a gt7pilot.exe mellett egy parancssorban):
+  gt7pilot parositas <PS5 IP>              egyszeri párosítás a PS5-tel
   gt7pilot teszt  <PS5 IP>                 kapcsolat- és kontrollerpróba
   gt7pilot figyel <PS5 IP>                 csak élő adatok és rögzítés
   gt7pilot kiserlet <PS5 IP> <név|mind>    automatikus kísérlet(ek)
@@ -161,18 +163,130 @@ class Recorder:
             self.f.close()
 
 
+class Abort(Exception):
+    pass
+
+
 # --------------------------------------------------------------------------- kontroller
 
-class Pad:
-    """Virtuális DualShock 4. GT7 alapkiosztás: R2 gáz, L2 fék, bal kar kormány."""
+import base64
+import ctypes
+import json
+import urllib.parse
+import urllib.request
+import webbrowser
 
-    def __init__(self):
-        import vgamepad as vg
-        self.vg = vg
-        self.pad = vg.VDS4Gamepad()
-        self.throttle = self.brake = 0.0
-        self.steer = 0.0
-        self.release()
+CLIENT_ID = "ba495a24-818c-472b-b12d-ff231c1b5745"
+CLIENT_SECRET = "mvaiZkRsAsI1IBkY"
+SCOPE = ("psn:clientapp referenceDataService:countryConfig.read pushNotification:webSocket.desktop.connect "
+         "sessionManager:remotePlaySession.system.update")
+REDIRECT = "https://remoteplay.dl.playstation.net/remoteplay/redirect"
+LOGIN_URL = ("https://auth.api.sonyentertainmentnetwork.com/2.0/oauth/authorize?service_entity=urn:service-entity:psn"
+             "&response_type=code&client_id=" + CLIENT_ID + "&redirect_uri=" + REDIRECT +
+             "&scope=" + urllib.parse.quote(SCOPE) + "&request_locale=en_US&ui=pr&service_logo=ps"
+             "&layout_type=popup&smcid=remoteplay&prompt=always&PlatformPrivacyWs1=minimal&")
+TOKEN_URL = "https://auth.api.sonyentertainmentnetwork.com/2.0/oauth/token"
+
+BUTTONS = {"CROSS": 1 << 0, "CIRCLE": 1 << 1, "SQUARE": 1 << 2, "TRIANGLE": 1 << 3,
+           "LEFT": 1 << 4, "RIGHT": 1 << 5, "UP": 1 << 6, "DOWN": 1 << 7,
+           "L1": 1 << 8, "R1": 1 << 9, "L3": 1 << 10, "R3": 1 << 11,
+           "OPTIONS": 1 << 12, "SHARE": 1 << 13, "TOUCHPAD": 1 << 14, "PS": 1 << 15}
+
+
+def config_path():
+    return os.path.join(logs_folder(), "ps5.json")
+
+
+def load_config():
+    try:
+        with open(config_path()) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_config(cfg):
+    os.makedirs(logs_folder(), exist_ok=True)
+    with open(config_path(), "w") as f:
+        json.dump(cfg, f, indent=2)
+
+
+def psn_account_id(redirect_url):
+    """A Sony bejelentkezés után kapott címből lekéri a fiókazonosítót.
+    Közvetlenül a Sony szerverével beszél; a belépési tokent nem menti el."""
+    code = urllib.parse.parse_qs(urllib.parse.urlparse(redirect_url.strip()).query).get("code", [""])[0]
+    if not code:
+        raise ValueError("A beillesztett címben nincs 'code=' rész.")
+    auth = "Basic " + base64.b64encode(f"{CLIENT_ID}:{CLIENT_SECRET}".encode()).decode()
+    body = urllib.parse.urlencode({"grant_type": "authorization_code", "code": code,
+                                   "scope": SCOPE, "redirect_uri": REDIRECT}).encode()
+    req = urllib.request.Request(TOKEN_URL, data=body, headers={
+        "Authorization": auth, "Content-Type": "application/x-www-form-urlencoded"})
+    token = json.load(urllib.request.urlopen(req, timeout=20))["access_token"]
+    req = urllib.request.Request(f"{TOKEN_URL}/{token}", headers={"Authorization": auth})
+    user_id = int(json.load(urllib.request.urlopen(req, timeout=20))["user_id"])
+    return base64.b64encode(user_id.to_bytes(8, "little")).decode()
+
+
+def load_rp():
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    if hasattr(os, "add_dll_directory"):
+        os.add_dll_directory(base)
+    name = "gt7rp.dll" if os.name == "nt" else "libgt7rp.so"
+    lib = ctypes.CDLL(os.path.join(base, name))
+    lib.gt7rp_register.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32,
+                                   ctypes.c_char_p, ctypes.c_char_p]
+    lib.gt7rp_connect.restype = ctypes.c_void_p
+    lib.gt7rp_connect.argtypes = [ctypes.c_char_p] * 4
+    lib.gt7rp_status.argtypes = [ctypes.c_void_p]
+    lib.gt7rp_quit_reason.argtypes = [ctypes.c_void_p]
+    lib.gt7rp_quit_reason.restype = ctypes.c_char_p
+    lib.gt7rp_last_log.restype = ctypes.c_char_p
+    lib.gt7rp_set_controller.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint8, ctypes.c_uint8,
+                                         ctypes.c_int16, ctypes.c_int16, ctypes.c_int16, ctypes.c_int16]
+    lib.gt7rp_close.argtypes = [ctypes.c_void_p]
+    return lib
+
+
+class Pad:
+    """Saját Remote Play kapcsolat. GT7 alapkiosztás: R2 gáz, L2 fék, bal kar kormány."""
+
+    def __init__(self, ps5_ip):
+        cfg = load_config()
+        if not cfg.get("regist_key"):
+            raise Abort("Még nincs párosítva a PS5. Futtasd előbb a párosítást (menü: 4).")
+        self.rp = load_rp()
+        acc = base64.b64decode(cfg["account_id"])
+        self.h = self.rp.gt7rp_connect(ps5_ip.encode(), bytes.fromhex(cfg["regist_key"]),
+                                       bytes.fromhex(cfg["morning"]), acc)
+        if not self.h:
+            raise Abort("Nem sikerült elindítani a Remote Play kapcsolatot.")
+        print("Remote Play kapcsolódás...")
+        t0 = time.time()
+        while True:
+            st = self.rp.gt7rp_status(self.h)
+            if st == 1:
+                break
+            if st == -1:
+                reason = self.rp.gt7rp_quit_reason(self.h).decode(errors="replace")
+                self.rp.gt7rp_close(self.h); self.h = None
+                raise Abort(f"A Remote Play kapcsolat nem jött létre: {reason}")
+            if time.time() - t0 > 30:
+                raise Abort("A Remote Play kapcsolat 30 mp alatt sem jött létre.")
+            time.sleep(0.1)
+        print("Remote Play kapcsolat él. ✓")
+        self.buttons = 0
+        self.throttle = self.brake = self.steer = 0.0
+        self._send()
+
+    def alive(self):
+        return self.h is not None and self.rp.gt7rp_status(self.h) == 1
+
+    def _send(self):
+        if self.h is None:
+            return
+        self.rp.gt7rp_set_controller(self.h, self.buttons, int(self.brake * 255), int(self.throttle * 255),
+                                     int(self.steer * 32767), 0, 0, 0)
 
     def set(self, throttle=None, brake=None, steer=None):
         if throttle is not None:
@@ -181,30 +295,29 @@ class Pad:
             self.brake = min(1.0, max(0.0, brake))
         if steer is not None:
             self.steer = min(1.0, max(-1.0, steer))
-        self.pad.right_trigger(value=int(self.throttle * 255))
-        self.pad.left_trigger(value=int(self.brake * 255))
-        self.pad.left_joystick_float(x_value_float=self.steer, y_value_float=0.0)
-        self.pad.update()
+        self._send()
 
     def press(self, button, seconds=0.15):
-        b = getattr(self.vg.DS4_BUTTONS, f"DS4_BUTTON_{button}")
-        self.pad.press_button(button=b)
-        self.pad.update()
+        self.buttons |= BUTTONS[button]
+        self._send()
         time.sleep(seconds)
-        self.pad.release_button(button=b)
-        self.pad.update()
+        self.buttons &= ~BUTTONS[button]
+        self._send()
 
     def release(self):
+        self.buttons = 0
         self.throttle = self.brake = self.steer = 0.0
-        self.pad.reset()
-        self.pad.update()
+        self._send()
+
+    def close(self):
+        if self.h is not None:
+            self.release()
+            time.sleep(0.1)
+            self.rp.gt7rp_close(self.h)
+            self.h = None
 
 
 # --------------------------------------------------------------------------- vészleállítás
-
-class Abort(Exception):
-    pass
-
 
 def esc_pressed():
     if os.name != "nt":
@@ -223,6 +336,8 @@ class Pilot:
     def check(self):
         if esc_pressed():
             raise Abort("ESC – vészleállítás")
+        if not self.pad.alive():
+            raise Abort("Megszakadt a Remote Play kapcsolat")
         if not self.tel.alive():
             raise Abort("Nem jön telemetria (szünet, menü vagy megszakadt kapcsolat)")
         s = self.tel.state
@@ -403,15 +518,16 @@ def cmd_teszt(ps5_ip):
         time.sleep(4)
     print("Látott csomagok:", tel.sizes)
 
-    print("\nKontrollerpróba. Az autó álljon a pályán, a Pylux legyen csatlakozva.")
+    print("\nKontrollerpróba. Az autó álljon a pályán. (A Pylux és a PS Remote Play legyen bezárva!)")
     print("Enter = indulás, Ctrl+C = kihagyás")
     try:
         input()
     except KeyboardInterrupt:
         tel.close(); rec.close(); return
-    pad = Pad()
-    p = Pilot(tel, pad, rec)
+    pad = None
     try:
+        pad = Pad(ps5_ip)
+        p = Pilot(tel, pad, rec)
         p.hold(2, throttle=0.3, label="Próba: 30% gáz")
         got = tel.state["throttle"]
         p.hold(1, throttle=0, brake=0.5, label="Próba: 50% fék")
@@ -421,11 +537,12 @@ def cmd_teszt(ps5_ip):
         if got > 30 and got_brake > 30:
             print("✓ A robotpilóta irányítja az autót. Mehetnek a kísérletek!")
         else:
-            print("✗ A játék nem kapta meg a bemenetet. Lásd a README hibaelhárítását.")
+            print("✗ A játék nem kapta meg a bemenetet.")
     except Abort as e:
         print("\nLeállítva:", e)
     finally:
-        pad.release(); tel.close(); rec.close()
+        if pad: pad.close()
+        tel.close(); rec.close()
         print("Mentve:", rec.path)
 
 
@@ -438,9 +555,10 @@ def cmd_kiserlet(ps5_ip, name):
     print("Állj meg egy hosszú egyenes elején. Enter = indulás, ESC = vészleállítás.")
     input()
     tel, rec = start(ps5_ip)
-    pad = Pad()
-    p = Pilot(tel, pad, rec)
+    pad = None
     try:
+        pad = Pad(ps5_ip)
+        p = Pilot(tel, pad, rec)
         for n in names:
             title, fn = EXPERIMENTS[n]
             print(f"\n=== {title} ===")
@@ -454,8 +572,39 @@ def cmd_kiserlet(ps5_ip, name):
         rec.marker(f"MEGSZAKÍTVA | {e}")
         print("\nLeállítva:", e or "Ctrl+C")
     finally:
-        pad.release(); tel.close(); rec.close()
+        if pad: pad.close()
+        tel.close(); rec.close()
         print("Mentve:", rec.path)
+
+
+def cmd_parositas(ps5_ip):
+    print("=== Párosítás a PS5-tel (csak egyszer kell) ===\n")
+    print("1) Megnyitom a Sony bejelentkező oldalát a böngészőben. Jelentkezz be a PSN-fiókoddal.")
+    print("   A végén egy üres oldal jön, a címsorban: remoteplay.dl.playstation.net/...redirect?code=...")
+    input("   Enter = böngésző megnyitása ")
+    webbrowser.open(LOGIN_URL)
+    url = input("\n2) Másold ki a TELJES címet a böngésző címsorából, és illeszd be ide (jobb klikk): ").strip()
+    try:
+        acc = psn_account_id(url)
+    except Exception as e:
+        print("HIBA a fiókazonosító lekérésénél:", e)
+        print("A kód csak pár percig érvényes – próbáld újra a bejelentkezéstől.")
+        return
+    print("   Fiókazonosító megvan. ✓ (A belépési tokent nem mentettem el.)")
+    print("\n3) A PS5-ön: Beállítások > Rendszer > Távoli lejátszás > Eszköz csatlakoztatása")
+    pin = input("   Írd be a PS5-ön látható 8 jegyű számot: ").strip().replace(" ", "")
+    if not (pin.isdigit() and len(pin) == 8):
+        print("A kódnak 8 számjegyből kell állnia."); return
+    rp = load_rp()
+    key = ctypes.create_string_buffer(16)
+    morning = ctypes.create_string_buffer(16)
+    print("   Párosítás...")
+    r = rp.gt7rp_register(ps5_ip.encode(), base64.b64decode(acc), int(pin), key, morning)
+    if r != 0:
+        print("HIBA: a párosítás nem sikerült:", rp.gt7rp_last_log().decode(errors="replace"))
+        return
+    save_config({"ip": ps5_ip, "account_id": acc, "regist_key": key.raw.hex(), "morning": morning.raw.hex()})
+    print("\n✓ Párosítva! A kulcsok itt vannak:", config_path())
 
 
 def cmd_lista():
@@ -477,7 +626,9 @@ def menu():
         open(cfg, "w").write(ip)
     if not ip:
         print("IP-cím nélkül nem megy."); return
-    print("\n1 = teszt (kapcsolat + kontrollerpróba)\n2 = figyelés és rögzítés\n3 = kísérlet")
+    paired = bool(load_config().get("regist_key"))
+    print(f"\nPárosítva: {'igen' if paired else 'NEM – előbb a 4-es pont'}")
+    print("1 = teszt (kapcsolat + kontrollerpróba)\n2 = figyelés és rögzítés\n3 = kísérlet\n4 = párosítás a PS5-tel")
     choice = input("Választás: ").strip()
     if choice == "1":
         cmd_teszt(ip)
@@ -486,6 +637,8 @@ def menu():
     elif choice == "3":
         cmd_lista()
         cmd_kiserlet(ip, input("Kísérlet neve: ").strip())
+    elif choice == "4":
+        cmd_parositas(ip)
 
 
 def main(argv):
@@ -496,6 +649,8 @@ def main(argv):
     cmd = argv[1]
     if cmd == "lista":
         cmd_lista()
+    elif cmd == "parositas" and len(argv) >= 3:
+        cmd_parositas(argv[2])
     elif cmd == "teszt" and len(argv) >= 3:
         cmd_teszt(argv[2])
     elif cmd == "figyel" and len(argv) >= 3:

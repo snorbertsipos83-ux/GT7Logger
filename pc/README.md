@@ -1,20 +1,16 @@
 # GT7 robotpilóta (Windows)
 
-Virtuális kontrollerrel vezeti az autót a Pyluxon (Remote Play) keresztül, közben olvassa és rögzíti a GT7 telemetriát.
+Saját Remote Play kapcsolattal (gt7rp.dll, a nyílt forrású chiaki-ng könyvtárra építve) vezeti az autót, közben olvassa és rögzíti a GT7 telemetriát. Nem kell hozzá Pylux, sem virtuális kontroller-illesztőprogram.
 
-## Előkészítés (egyszer)
-1. A gép legyen az **otthoni hálózaton** (kábel vagy Wi-Fi), ugyanott, ahol a PS5.
-2. Telepítsd a **Pylux** Windows-verzióját, és párosítsd a PS5-tel.
-3. Telepítsd a **ViGEmBus** illesztőprogramot (github.com/nefarius/ViGEmBus → Releases → setup .exe). Ez kell a virtuális kontrollerhez.
-4. Töltsd le a `gt7pilot.exe`-t.
+## Adatvédelem
+- A PSN-bejelentkezés a Sony saját oldalán történik, a böngésződben.
+- A program a bejelentkezés után kapott egyszer használatos kódból **csak a fiókazonosítót** kéri le közvetlenül a Sonytól; a belépési tokent nem menti el, és sehova máshova nem küldi.
+- A párosítás kulcsai a gépeden maradnak: `Dokumentumok\GT7Pilot\ps5.json`.
 
 ## Használat
-1. Indítsd el a Pyluxot, csatlakozz a PS5-höz.
-2. A GT7-ben válassz egyjátékos módot (Time Trial), egy hosszú egyenessel (pl. Special Stage Route X).
-3. Indítsd el a `gt7pilot.exe`-t, add meg a PS5 IP-címét, és válaszd az **1 = teszt**-et.
-4. Ha a teszt sikeres, jöhetnek a kísérletek (3).
+1. A gép és a PS5 legyen ugyanazon az otthoni hálózaton. A Pylux / PS Remote Play legyen bezárva.
+2. `gt7pilot.exe` → PS5 IP-címe → **4 = párosítás** (csak egyszer).
+3. GT7: Time Trial, hosszú egyenes (pl. Special Stage Route X).
+4. **1 = teszt**, utána **3 = kísérlet**.
 
-**Vészleállítás: ESC** – minden pedált és a kormányt elengedi.
-A felvételek: `Dokumentumok\GT7Pilot`.
-
-Csak egyjátékos módban használd, online versenyen soha.
+**Vészleállítás: ESC.** Csak egyjátékos módban használd, online soha.
